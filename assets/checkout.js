@@ -140,8 +140,14 @@
       if (bucket === void 0) {
         return;
       }
-      for (const listener of bucket) {
-        listener(payload);
+      for (const listener of [...bucket]) {
+        try {
+          listener(payload);
+        } catch (error) {
+          queueMicrotask(() => {
+            throw error;
+          });
+        }
       }
     }
   };
@@ -202,6 +208,9 @@
     noProviders: "No mobile money provider is available for this country.",
     noQuote: "Conversion between {from} and {to} is not available. Please select {to}.",
     payIn: "Pay in",
+    payInHint: "Choose the currency you will pay with.",
+    orderAmount: "Amount",
+    convertedAmount: "Converted amount",
     exchangeRate: "Exchange rate: 1 {from} = {rate} {to}",
     retry: "Retry",
     retryHint: "Your payment was not completed. Press Retry to start again."
@@ -261,6 +270,9 @@
     noProviders: "Aucun op\xE9rateur mobile money n'est disponible pour ce pays.",
     noQuote: "La conversion entre {from} et {to} n'est pas disponible. Veuillez s\xE9lectionner {to}.",
     payIn: "Payer en",
+    payInHint: "Choisissez la devise avec laquelle vous payez.",
+    orderAmount: "Montant",
+    convertedAmount: "Montant converti",
     exchangeRate: "Taux de change : 1 {from} = {rate} {to}",
     retry: "R\xE9essayer",
     retryHint: "Votre paiement n'a pas abouti. Appuyez sur R\xE9essayer pour recommencer."
@@ -467,10 +479,16 @@
     return `${code}${national}`;
   }
   function providerAcceptedCurrencies(provider) {
-    if (provider.accepted_currencies !== void 0 && provider.accepted_currencies.length > 0) {
-      return [...provider.accepted_currencies];
+    const accepted = Array.isArray(provider.accepted_currencies) ? provider.accepted_currencies : [];
+    const codes = [
+      ...new Set(
+        accepted.filter((code) => typeof code === "string").map((code) => code.trim().toUpperCase()).filter((code) => code !== "")
+      )
+    ];
+    if (codes.length > 0) {
+      return codes;
     }
-    return [provider.currency_code];
+    return typeof provider.currency_code === "string" && provider.currency_code !== "" ? [provider.currency_code.toUpperCase()] : [];
   }
   function unionProviderCurrencies(providers) {
     const codes = /* @__PURE__ */ new Set();
@@ -676,6 +694,8 @@
         state.highlightedProviderCode = void 0;
         state.customerName = null;
         lastMatchedIdentifier = "";
+        lookupSeq += 1;
+        lookup = void 0;
         state.providers = paginated(payload);
         state.quoteUnavailable = false;
         if (!state.lockCurrency) {
@@ -737,36 +757,67 @@
       translate = createTranslator(locale, catalogOverrides);
       notify();
     };
-    const matchProvider = async () => {
-      const trimmed = state.identifier.trim();
-      if (trimmed === "") {
-        return;
-      }
-      if (trimmed === lastMatchedIdentifier) {
-        return;
-      }
+    let lookup;
+    let lookupSeq = 0;
+    const runMatch = async (trimmed, key) => {
+      const seq = ++lookupSeq;
+      let payload;
       try {
-        const payload = await http.get(session.paths.matchProvider, {
+        payload = await http.get(session.paths.matchProvider, {
           account_number: e164OrIdentifier(),
           get_lookup: true,
           operation_type: routingOperationType()
         });
-        const entity = typeof payload.entity === "string" ? payload.entity : void 0;
-        if (entity !== void 0) {
-          state.highlightedProviderCode = entity;
-          const matched = state.providers.find((item) => item.code === entity);
-          if (matched !== void 0) {
-            state.selectedProvider = matched;
-            applyProviderCurrency(matched);
-          }
-        }
-        state.customerName = extractCustomerName(payload);
-        lastMatchedIdentifier = trimmed;
-        await refreshLimitsAndFees();
-        notify();
       } catch (error) {
-        fail(error);
+        if (seq === lookupSeq) {
+          fail(error);
+        }
+        return;
       }
+      if (seq !== lookupSeq || key !== lookupKey()) {
+        return;
+      }
+      const entity = typeof payload.entity === "string" ? payload.entity : void 0;
+      if (entity !== void 0) {
+        state.highlightedProviderCode = entity;
+        const matched = state.providers.find((item) => item.code === entity);
+        if (matched !== void 0) {
+          state.selectedProvider = matched;
+          applyProviderCurrency(matched);
+        }
+      }
+      state.customerName = extractCustomerName(payload);
+      lastMatchedIdentifier = trimmed;
+      notify();
+      try {
+        await refreshLimitsAndFees();
+      } catch (error) {
+        if (seq === lookupSeq) {
+          fail(error);
+          return;
+        }
+      }
+      if (seq === lookupSeq) {
+        notify();
+      }
+    };
+    const lookupKey = () => `${state.selectedCountry?.code ?? ""}:${e164OrIdentifier()}`;
+    const matchProvider = () => {
+      const trimmed = state.identifier.trim();
+      if (trimmed === "" || trimmed === lastMatchedIdentifier) {
+        return Promise.resolve();
+      }
+      const key = lookupKey();
+      if (lookup !== void 0 && lookup.key === key) {
+        return lookup.promise;
+      }
+      const promise = runMatch(trimmed, key).finally(() => {
+        if (lookup?.promise === promise) {
+          lookup = void 0;
+        }
+      });
+      lookup = { key, promise };
+      return promise;
     };
     const setCurrency = async (code) => {
       if (state.lockCurrency) {
@@ -846,8 +897,14 @@
       try {
         simulation = await feeSimulation(payCurrency);
       } catch (error) {
-        if (!isNoQuote(error) || payCurrency === state.currency) {
+        if (!(error instanceof MerchantBackendException)) {
           throw error;
+        }
+        if (!isNoQuote(error) || payCurrency === state.currency) {
+          state.fees = void 0;
+          state.quoteUnavailable = true;
+          state.error = messageFromError(error);
+          return;
         }
         notice = t("noQuote", { from: payCurrency, to: state.currency });
         state.fees = void 0;
@@ -963,9 +1020,7 @@
           if (fees !== "") {
             payload.fees = fees;
           }
-          created = await http.post(session.paths.deposits, payload, {
-            "Idempotency-Key": reference
-          });
+          created = await http.post(session.paths.deposits, payload, idempotencyHeaders(reference));
         } else {
           created = await http.post(session.paths.payouts, {
             provider_code: state.selectedProvider.code,
@@ -973,7 +1028,7 @@
             amount: state.amount,
             currency: state.currency,
             destination_account: e164OrIdentifier()
-          }, { "Idempotency-Key": reference });
+          }, idempotencyHeaders(reference));
         }
         state.status = created;
         if (typeof created.status === "string" && isTerminalStatus(created.status)) {
@@ -1036,6 +1091,7 @@
         fail(error);
       }
     };
+    const idempotencyHeaders = (reference) => options.idempotencyHeader === true ? { "Idempotency-Key": reference } : {};
     const retry = async () => {
       if (options.onRetry !== void 0) {
         await options.onRetry();
@@ -1127,6 +1183,156 @@
 
   // ../../sdks/javascript/packages/checkout/src/assets/logo.ts
   var DEFAULT_LOGO_URL = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAewAAAHsCAYAAAAQKp5gAAAguklEQVR4nO3dT2yUZ57g8V/vdEvzz1WjbbVmZaia0UozYeKYuTQJjsyFaHCvsBSkMURygrSkycE+pBeQBqNGC0hEmJECSR/sAyQcSCy14wORsBQYNXvAwpnxnOI4TbSH2a7CaFarltb2zLZGPTO9B1w0SWgCrreq3qfq85FarRDq9dt0d771PO/zPs83uos9vwoAINf+Q6tvAAD4eoINAAkQbABIgGADQAIEGwASINgAkADBBoAECDYAJECwASABgg0ACRBsAEiAYANAAgQbABIg2ACQAMEGgAQINgAkQLABIAGCDQAJEGwASIBgA0ACBBsAEiDYAJAAwQaABAg2ACRAsAEgAYINAAkQbABIgGADQAIEGwASINgAkADBBoAECDYAJECwASABgg0ACRBsAEiAYANAAgQbABIg2ACQAMEGgAQINgAkQLABIAGCDQAJEGwASIBgA0ACBBsAEiDYAJAAwQaABAg2ACRAsAEgAYINAAkQbABIgGADQAIEGwASINgAkADBBoAECDYAJECwASABgg0ACRBsAEiAYANAAgQbABIg2ACQAMEGgAQINgAkQLABIAGCDQAJEGwASIBgA0ACBBsAEiDYAJAAwQaABAg2ACRAsAEgAYINAAkQbABIgGADQAIEGwASINgAkADBBoAECDYAJECwASABgg0ACRBsAEiAYANAAgQbABIg2ACQAMEGgAQINgAkQLABIAGCDQAJEGwASIBgA0ACBBsAEiDYAJAAwQaABAg2ACRAsAEgAYINAAkQbABIgGADQAIEGwASINgAkADBBoAECDYAJECwASABgg0ACRBsAEiAYANAAgQbABIg2ACQAMEGgAQINgAkQLABIAGCDQAJEGwASIBgA0ACBBsAEiDYAJAAwQaABAg2ACRAsAEgAYINAAkQbABIgGADQAIEGwASINgAkADBBoAECDYAJECwASABgg0ACRBsAEiAYANAAgQbABIg2ACQAMEGgAQINgAkQLABIAGCDQAJEGwASIBgA0ACBBsAEiDYAJAAwQaABAg2ACRAsAEgAYINAAkQbABIgGADQAIEGwASINgAkADBBoAECDYAJECwASABgg0ACRBsAEiAYANAAgQbABIg2ACQAMEGgAQINgAkQLABIAGCDQAJEGwASIBgA0ACBBsAEiDYAJAAwQaABAg2ACRAsAEgAd9s9Q2QX/uG98TmcvcXfm1tZS1WVtYiIqJaWY6IiNWVtVhdWY1q5W7T7xGgUwh2B3tYkB/00tf8/YdZXVmLamX5/r9XK3fjTuVuVCvLcWf9r6HTFIqFKBZ/PwrFQhSKXVEqb7r/9570/2MRER9MfXj/CzOd4xvdxZ5ftfomaI2Zq5eir39b03/u0uLtuFO5G58u3o6lxc/jTmU5lhZvN/0+IAuFYiFK5e7o6d0SxWJXPN37VBSLhdhc7r7/71kbGjwQ83MLmV+XfDPCpul6erdET++WGNi98wu/Pj+3EJ8u3o7PFj+PpcXbIk6ulMrd8XTvn0W53B1P9z4VPb1bolTeFIViV6tvjQ4h2ORGX/+2L4z4V1fWYmnxdtyaW4j59X9BM5TK3dHX/2w83ftUPLP+BVOYaTXBJrcKxa6vRHx+biGuzd6ITxdvCziZ6endEs+v/2+tr3+bOJNLgk1SHgx4tXI35uf+Lubn/j4+mr0RqyurLb47UlEqd8f3dr8g0CRFsElWqdwdpeE9sW94T5yPe6Pv6akPY35uwQpavqBQLERP71MxsHtn/JfdLzRkIRg0mmDTNh4cfYs3hWIhXhp+MQZ27/QMmrYg2LSlh8V7eupKa2+Khnsw0q14ZREaSbBpe7V4nzpzND6a/cn9kTftoTbdfWRs1EiatibYdIxCsSv2rT/zrlbuxrnxCYvVEtbXvy0Gdu+Ml4b3iDQdQbDpSKVyd5yfOB2nVtbio9mfxLnxSc+6E2DKm04m2HS0B0fd12ZvxIXJy6bLc6hU3hT7hl+MgyP7jabpWIIN6wZ274yB3TvvT5dbpNZ6ff3b4sjYqNE0hPOw4Stq0+Uff3I99g3vafXtdKS+/m0xc/VSyw6ogTwywmbDThwbj0KxEBH3Ird5/cjAUnlTlNpgY4pauA+PjRpxN8m+4T1xZGzUxibwEILNhl2bvfHI861rES+VN8Xm9eMHN5e745neLU28y/oJd+O1a6irlbuxsrIan62fPFet3I21lTWL5tgQwaZhqpW79/b7jq8u4qrFu69/W/T0bolnEnh/Vrizl3qoV1fWolJZjs8Wb0e1cjfuVO7G0uLtWF1ZfeSX2ad7n4q+EGyejGDTErXzrq/N3rj/a7Vzsvv6vxtPr0c8j2rhPjiyP77/8uteB9uAFBeTra6sxa31rW4/W/w85uf+7pFRhqwJNrlRi3ht5Foqb1rfpey78Xz/s7kbhfX0PhUff3ItpqeueI/7MaUU6toRruJMXgg2uVWtLEd1avl+wGtnFu/avTOez9E/8GvvcZ8bn4g3xydafTu5VCgW4tSZv8r1qvtaoK/N3oilxc/tgEfuCDbJqI3AL0xevj/6Hti9M763e2erby0iIg6Pjcbe9XB7vv1rR8ZGc7nhyer6LnfOUycVgk2SHhx9F4qF+N7unbF3+MWWj7xrz7f7+r/b8dPkff3b4q2JN3L1KGN1ZS1+PHUlrs3esKMdyRFskre6shrTU1dieurK/ZF3q1ce7xveE339z8Y7k5fjwuTllt1HKxSKhTgyNhIHR/a3+lYiQqRpH4JNW3lw5N3TuyUOjrwS39v9QkumY0vl7jh55mgM7N4Zh0aPd8Roe9/wnjh15mjLp79FmnYk2LStpcXbcWj0eJwrT7Z01N3Xvy0+/uRanDx2tm1H26XypvVHAa19JHFrbiGuz96IH0996Jk0bcde4rS9auXeiPu5rbtiaPBA3GrRiOvkmaMxc/VSlNa3cG0Xr428EtdvzrQs1qsra3Fh8nIMDR6IvYMH4sLkZbGmLRlh01Hm5xZi7+CBKJU3xeGxkaa/ZtTXvy0+uHqpLVaSF4qFeGvidAy0aJV+tXI33pm8bDRNxzDCpiNVK8txaPR4bN860PRw1laSn584ff/wlNT09W+Lv7k505JY35pbiKHBA7F96y6jaTqKYNPRWhnufcN74vrNmeSmyE+tT+03ez1ALdR7Bw9YSEZHEmyI1oW7VO6Ojz+5FkfGRpv2MzeqVN4U12/ONP11LaGGewQbHtCqcB8eG831FHlf/7a4fnMmepp4IItQwxcJNjxELdy7dgzFnSYd+pDXKfIjY6Mxc/VS096tFmp4OMGGR1havB3Pbd0Vh0aPNyXcpXJ3XL85EwO7X2j4z/o6hWIhZq5eisNNmq6vVu4KNTyCYMNjmJ66En+x4y+bchpXodgV777/dkufa5fKm+JvmvRu9erKWrw5PhHbt+4SangEwYbHtLqyFufGJ2L71oFYWrzd8J93eGw0Tp052vCf82W159XNWAV+YfK9eG7rQJxzLCl8LcGGJ1StLMeuHUNNmSY/OLK/qc+1Xxt5pSnPq5cWb8fQ4IE4eWzce9TwmAQbNmh66koMDR5o+Grynt4t8UETtjQ9MjYaJ8+MNfRnrK6sxYljZ2PXjiHT3/CEBBvqUFtN3ujRdqncHR9cvdSQ16oKxUKcn3ij4YvLbs0txK4dQ3GxTQ9AgUYTbMhAbbTdyFFjqdwdM1cvZbqCvFTeFDNX3419wy9mds0vq42q9w4e6IgjRqFRBBsyUq0sx9DggYauJK+tIH8to93GqpXlWFr8PJNrPYxRNWRHsCFjtZXkjZwiP3nmaGavfR0a/WFDvmQYVUO2BBsaoFpZjr/Y8ZdxoYEjy8Njo5lF+9z4RGbRrlbuGlVDAwg2NMjqylqcPHY2Thw727CfkbdoT099GLt2DDXlPXXoNIINDXZx8nJDp8izjvZGZwVOHDsbh0Z/6L1qaBDBhiaoLUhr1CryLKN98tjZmJ768LF/vylwaA7BhiZp9CryLKN9aPSHj/Xl4tbcQuwdPGAKHJpAsKHJzo1PNOy5dpbRfvXl1x8Z4guT71kFDk0k2NACFycvx9DggYY8780q2qsra/H9l3/w0GfvJ46djZPHxuv+GcDjE2xokfm5hdi1Y29DFqMdHhvNZPey2jR+7YvF6spavPryDzyvhhYQbGihWhAbEe3zE29kcp71vXt89f4JW9dmf5LB3QFPSrChxWqbrDRi4da77/8okwNDlhZve78aWuybrb4B0vXO+z+K1ZW1qFaWo1q5G3cqd6NaWY4763/N41tdWYuhwQPx1sQbMbB7Z2bXLRS74p33f2RxGLQBwWbDaiO3vvjqtOvqylosLd6O1ZW1mJ9biE8Xb8fS4uc21XiEe8+HX4/zE29kenpW7WjOXTuG/Pk3UaFYiFK5O3p6t0Sx2BVP9z4VxWIhNpe7G362Oe1JsGmIQrHr/vPTB0eMS4u3Y2nxdnw0+z/is8XbRn0PcWj0hxERmUf73fffjqHBA5ldk18rlbujr//ZeLr3qSiXN0VP75bYXO5u9W3RZgSbpurp3RI9vVti3/CeiPhiwC1m+rVGRLuvf1ucOnO0oXubd4JCsRA9vU/F8/3boq9/W/T0bolCsavVt0UHEGxa6ssBvzZ7Iz6avRHzcwsdP/puRLQPjuyPO5W7DT1FrB319W+LZ3q3xMDunQJNywg2uTKwe+f9KfT5uYWYnvowPpq90bHPXhsR7ZNnjsani7cbtq95u+jr3xYDu3fGS8N7BJpcEGxyq299yvHUylp8NPuTmJ76sCMj04hov/v+j2LXjqGOn8X4MpEmz7yHTe4Vil2xb3hPzFy9FB9/cj32De/puFW2j3sYx+O697rX21EoFjK7ZqoKxUIcGRuNn/5sPmauXorXRvaLNbkk2CSlVO6O8xOn44Orl+L8xOmOCvfXHcbxpHp6t8SRsZHMrpeavv5tMXP1Uvz0Z7fi8NioSJN7gk2SSuXu2De8Jz7+5FrHhPtRh3Fs1MGR/ZlOteddbTT9t59cj5mrlzLZuhWaRbBJXieFuxF7j586M9b2f26/DvW1ODw26h1pkiTYtI1OCXe1shyvvvx6Zivn2/l59pdDbdqblAk2bacTwr20eDtOHPvrzK7Xbs+zhZp2JNi0rX3De+KD9VW/7Wh66kq8OT6R2fUOjuxvi2e6r428ItS0JcGmrZXK3XHyzNH4+JPr8UwGx0zmzbnxiZie+jCz652feCPZqfG+/m3xt59cj5NnxoSatiTYdIRSuTuu3Zxpy2nyE8fGM3vdq1TujrcmTmdyrWYplTfFzNVLMXP1ksVktDXBZsOmp67ER7M34tbcQqyurLX6dh5LbZq8tnd5O6i97pXVIrR728O+kMm1Gu21kVfi+s2ZtpjKh6/zje5iz69afRO0Rr3voW7fuiuqD7xeVDv/d/P6GcC1AxPyOj05PXUlzo1Pts32nLWNQLKwurIWz20dyO0e7j29W+LUmaO5DvXqylpUKsvrx8jejTuVu+tnxK/G4bHRur40Dg0e6MhtejudvcTJzOrKaiwtrsbS4u24Nnvj/q+Xypvi6d6n7u8NnpdnyfuG90Rf/7OZb/vZKvNzC/Hm+EQcGRut+1qFYle8NXE6Xn359QzuLFuvjbwSJ8+Mtfo2vqJ2oMpni5/H/NzffeHLLGRBsGm4amU5qpXl+xEvlTfdP2Th+f5tLR2Bl8rdMXP1Upwbn8h0xXWrnBufuH9Oc70Gdu+Mvv5tufkyUypvivMTp3Mzqq4F+trsjVha/Dy3sxG0D8Gm6aqV5ahOLcf01JWIuDeVu2/4xXi+/9mWLRo6PDYaff3b4tDo8eSnyA+NHo/rNz/IZLX3+Yk3YteOoZbHaGD3C/HWxOmWP165NbcQ12dvxI+nPmz5nwmdx6IzWm5+biEOjR6P57buildffj0+emA6vZn6+rfFB1cvRU9Opuw36t5OaD/I5FqlcnfLN1Q5deZovPv+2y2L9a25hTh57Gz82R89H3sHD8SFyctiTUsINrlybfZGfP/l12P71oE4cWw80z2zH0ep3B3Xb84kv9nK/NxCXJi8nMm1Do7sb8mXmFJ5U1y/ORMHW/DfxerKWrw5PhG7dgyJNLkh2ORStbIcFyffi+e27opDo8fj0wyPlXwcJ88czWTxViudG5/I7AvPqTNHM7nO4+rp3RIzLZjtuHV/tmcgzo1PZHqcKdRLsMm96akrMbBjKIYGD8StJi6AOjw2Gu++/6Nkd/5aXVmL/zb6w0yudW+dwZ5MrvV19g2/2PRNUG7NLcTQ4IHYO3ggpqeuGE2TS4JNMubnFmLv4IGmhntg9864fnMm2d3RspwaP3XmaMO/vBwZG13fHrU5z6sfDHVeVsPDbyLYJKcW7kOjx5vyjLtU7o4Prl5KNtpZTY0Xil1xcOSVDO7o4U6dORqHm/QYQqhJkWCTrOmpK/efcTc63ClHO8up8ddG9jfkz+D8xBtNWVwm1KRMsEne9NSVGFp/9thIKUc7q6nxQrErDmf4mlehWIjrN2di3/CLmV3zYVZX1uLEsbNCTdIEm7ZQrSzHodHjsX3rQENH27XXvlJ8VzurqfF7W7rWv9tYoViImavvNvzP8sLke/Hc1oG4mNGzfGgVwaatVCvL8dzWXQ3dZrRQ7IqZBEfaqytr8d+PjWdyrWxeeftVlBq4ErxauRtDgwfi5LFxq75pC4JNWzo3PtHQ0Xah2JXk9Pi12RuZTAn3ZbBf+erKWlyYfK/ue3mYC5Pvxa4dQ6a/aSuCTduqVpbjL3b8ZWavNX1Zqs+0D40ez+Q6WYyyL2a8g5hRNe1MsGlrqytrcfLY2Thx7GxD/gGeYrSrleVMvsTkbZR9a27BqJq2Jth0hIuTl2PXjr0NmSIvlbvjnfffTmpHtHPjE5l8gcnLKPvN8YnYO3jAqJq2Jth0jGplOYYa9FpPT++WOHXmrzK/bqNkNbJt9Sh7dWUthgYPxLk2OMscvo5g01Fq0W7Ec+19w3uSOjAkq9e8WjXKrlbumgKnowg2HenksbMNefXr8NhowzcByVIWfwZZjbJ/PPXhY//+2vPqamW5rp8LKRFsOta58Yk4cexs5tc9dWYsmUVo01NXMhmhZnF++DuPOS1+YfI9z6vpSIJNR7s4eTmz15xqau9op7IILYtR9sDunXX/561Wlr/2y8Ob4xNxMqPNXyA1gk3Hm566Eq++/HqmI7ZSuTvemjid2fUaaX5uIZNRdhYneT3qy8Ob4xMWl9HRBBvi3g5gQ4OvZhrtgd07M5kqboYsRtmvjeyve5T9m748iDUINty3tHg7Thz760yveXhsNInn2VmMsgvFrkwW3H00+5Mv/LVYwz2CDQ+YnrqS6TPtQrEr3nn/7cyu10jTT7BK+zf53u6dmdxHbaZDrOHXBBu+ZHrqSqavfN3bVOVoZtdrlOmpK3W/l53lK15iDV8k2PAQ58YnMo32wZH9mZwh3Wg/nrpS9zWyeG5/bnxSrOFLBBt+g3PjE5lME9ekMMrOYl/vvv5tdS8+8441fJVgwyOcODYeS4u3M7lWT++WOJzzrUuz2GM8q8VnwBcJNjzC6spafP/lH2Q24nttZH/uV41fzGCf9SwWnwFfJNjwNaqV5Xj15R9kcq1CsSvO53xDldWVtbpf8cpi8RnwRYINj2F+biGzE75SiFlWh4IA2RFsNmxzzqd2s3by2NnMjnI8P/FGJtdplPm5hbofA6SyyxukQrDZsJmrl+KnP5uPmauX4uSZozGw+4VkDrzYqEOjxzN5nl0qd+c+aFksPjPKhuwINnWp/UP5tZH98e77b8dPf3YrZq5eSmJx1UZUK8vx5vhkJtc6PDaa6y84WSw+G9j9QgZ3AkQINg3Q178tTp45Gh9/ci2u35yJfcN72ireFycvZzI1Xih2ZXLCVaNksfjsJa93QWYEm4bq6d0S5ydOx/WbM3F+4nTbhDurqfEsTrhqpC8fxPGkTItDdgSbpri3mcae+PiTa20R7qymxvM+yn7wII6NMi0O2RBsmq5dwp3V1HieR9mrK2uxtPh5XdewiQpkQ7BpmX3De+KD9QVqqcrifeUURtn1KJW7o1TuzuhuoHMJNi1VKnevL1C7nuRoe35uIa7N3qj7OnkeZX80+xPT4pADgk0ulMrd8fEn1+JIzg/HeJgTx87WHbQ8H5hhWhzyQbDJlcNjo8k9265WluveZCQi31Grd7V4T++W3M4gQCoEm9ypPdtOKdpZnSOd11eg6n2OXSh2RU/vUxndDXQmwSaXSuXuuH5zJnp6t7T6Vh5LFudIR+R3/+0sNlHxHBvqI9jkVqHYtb5TWj6f7X5ZVqPsvE4d36oz2M8YYUNdBJvcOz/xRhLRzmKUnefFZ1mckZ3XLyOQAsEmCalE+4M6n/VG5HfxWRZHbnqODRsn2GxYtXK3qT8vhWhXK8uZjETzuvis3te7PMeGjRNsNmzv4H+N7VsH4tDo8bqfbz6uU2fGcr8QLYvdz/Ia7Hpf7/IcGzZOsKlLtbIc01NXYu/ggdi+dSCmp67EnQaOvAvFrnjn/R/l+pWv+bmFWFq8Xdc19g3vyeZmMlbvCDvvX7Ygz77Z6hugfVQry3Fo9HiUypti7/CL8dLwntjcgD2kS+XueOf9t2No8NVMjrhshI9mbzwyTrfWo/7Z4udRrSw38c7qU3uOvdHFY4ViV5TK3U1/nALtQLDJXLWyHOfGJ+KDqQ/j8NhIQ0aLPb1b4sjYSJw4djbza2fh4uTlr2yzemtuIa7P3ogfZ3BkZSstLX5e15R9X/+zUZ26kt0NQYcwJU7D1Ebc27cONGSa/ODI/twuYnpwo5FbcwsxNHgg9g4eiAsZvKvdap/WOd3/tGlx2BAjbBquWlmO57buisNjo5kf7vHWxOl4bmv9rxs1Qm3xWRZnZufJZ3U+x7bwDDbGCJumOTc+kcnJVg8qFLvirYnTmV0vS/NzC20X64j6v4BYeAYbI9g01cXJy7Frx95Mp8gHdu/M7WtQ7ahaWa7rS1dt4RnwZASbpqtWlmNo8ECm0T4/8UZm1+Lr1f96159ldCfQOQSblsg62qVydxzO+Pk4v1m9C88a8boftDvBpmVq0c7qmfZrI/sdLtEk9S48s6c4PDnBpqWqleV49eUfZHKtQrErDo68ksm1eLR6d3IzJQ5PTrBpufm5hcw2QDHKbo56d2crFLsyuhPoHIJNLlycvJzJK1B5Pk+6nayurNX1KKNU7vbFCp6QYJMbh0aPZ/I8O6/nST9M4be+FQNdfxj7/mBzDHT9YfT8djoRq9S5YLBY/P2M7gQ6g2CTG9XKcrw5Pln3dfJ8nnRN3+99O2b+eHv89Kld8W7pu3G++8/j3dJ34/p/3hEf/8nO2PcHm1t9i1/rM8+xoakEm1zJamo8r3uMR0Qc+c6fxMwfbY++3/32Q/9+6Vu/E+e7/zxm/nh7FH7rW02+u8e3srJW1+c9x4YnI9jkTm0P7nq8lNPn2Ee+8ydx+Dt/+li/t+93vx0zf7S9wXe0cXfqXHjmXWx4MoJN7mSxB3eh2JW7afGe3y48dqzr+UyzrK78U12ftz0pPBnBJpeyGGXnbVr81H96ekOfe+0//nEup8brfRe7aJU4PBHBJpfm5+o/MvP5HI2wC7/1rd/4zPpxPpvH1eOrdT7D3lzelNGdQGcQbHLrwuR7dX2+p/ep3LzrW29wNxr7Rlqp8wuVRWfwZASb3Ppg6sO6r5GXUXbpW7/T0s83Qr0j7KJgwxMRbHKrWlmu+1So7TkJ9sq//2tdn6/+8hcZ3Um26jltzQgbnoxgk2v1rhYv52Ql8vw//7yuz3/2LysZ3Um+5OWRBaRAsMm1a7M36vr8071bMrqT+qz+2y9j/v9tPNpLv8jmCNKs1XsIiO1J4fEJNrlW76tDeTpk4s3/8z839Lnp/3snt1PiQPMINrm2urJW13PSiPyM4ub/+ecxvXLniT5T/eUv4sQ/ftagO2o972LD4xNscu/TxZ/W9fk8ve974h8/i2tr//uxfm/1l7+Ivf9rPlb//ZcNvquNq3dKvMvCM3hs32z1DcDXqdY5wi6VN8V81H+gSBZW/+2X8Wr172PfH2yOI9/509j8kNe1Vv/9X+PCz/8hLv78H3Id64h7R6IeGj3e6tuAjvCN7mLPr1p9E9Cp+n7v2/HMbxei6z/c23p06V9WY/6ffp77UAPNJ9gAkADPsAEgAYINAAkQbABIgGADQAIEGwASINgAkADBBoAECDYAJECwASABgg0ACRBsAEiAYANAAgQbABIg2ACQAMEGgAQINgAkQLABIAGCDQAJEGwASIBgA0ACBBsAEiDYAJAAwQaABAg2ACRAsAEgAYINAAkQbABIgGADQAIEGwASINgAkADBBoAECDYAJECwASABgg0ACRBsAEiAYANAAgQbABIg2ACQAMEGgAQINgAkQLABIAGCDQAJEGwASIBgA0ACBBsAEiDYAJAAwQaABAg2ACRAsAEgAYINAAkQbABIgGADQAIEGwASINgAkADBBoAECDYAJECwASABgg0ACRBsAEiAYANAAgQbABIg2ACQAMEGgAQINgAkQLABIAGCDQAJEGwASIBgA0ACBBsAEiDYAJAAwQaABAg2ACRAsAEgAYINAAkQbABIgGADQAIEGwASINgAkADBBoAECDYAJECwASABgg0ACRBsAEiAYANAAgQbABIg2ACQAMEGgAQINgAkQLABIAGCDQAJEGwASIBgA0ACBBsAEiDYAJAAwQaABAg2ACRAsAEgAYINAAkQbABIgGADQAIEGwASINgAkADBBoAECDYAJECwASABgg0ACRBsAEiAYANAAgQbABIg2ACQAMEGgAQINgAkQLABIAGCDQAJEGwASIBgA0ACBBsAEiDYAJAAwQaABAg2ACRAsAEgAYINAAkQbABIgGADQAIEGwASINgAkADBBoAECDYAJECwASABgg0ACRBsAEiAYANAAgQbABIg2ACQAMEGgAQINgAkQLABIAGCDQAJEGwASIBgA0ACBBsAEiDYAJAAwQaABAg2ACRAsAEgAYINAAkQbABIgGADQAIEGwASINgAkADBBoAECDYAJECwASABgg0ACRBsAEiAYANAAgQbABIg2ACQAMEGgAQINgAkQLABIAGCDQAJEGwASIBgA0ACBBsAEiDYAJAAwQaABAg2ACRAsAEgAf8f3StgqrS6+EwAAAAASUVORK5CYII=";
+
+  // ../../sdks/javascript/packages/checkout/src/currency-dropdown.ts
+  var SHARED_CURRENCIES = /* @__PURE__ */ new Set(["XAF", "XOF", "XCD", "XPF", "ANG"]);
+  var CURRENCY_COUNTRY = { EUR: "EU", USD: "US" };
+  function flagEmoji(code) {
+    if (code === void 0 || !/^[A-Za-z]{2}$/.test(code)) {
+      return "";
+    }
+    return [...code.toUpperCase()].map((char) => String.fromCodePoint(127462 + char.charCodeAt(0) - 65)).join("");
+  }
+  function marketCountryCode(currency, provider) {
+    const code = currency.trim().toUpperCase();
+    if (provider !== void 0 && provider.currency_code?.toUpperCase() === code && provider.country_code) {
+      return provider.country_code.toUpperCase();
+    }
+    if (SHARED_CURRENCIES.has(code)) {
+      return void 0;
+    }
+    return CURRENCY_COUNTRY[code] ?? (code.length === 3 ? code.slice(0, 2) : void 0);
+  }
+  function marketFlag(currency, provider, countries) {
+    const countryCode = marketCountryCode(currency, provider);
+    const country = countries.find((item) => item.code.toUpperCase() === countryCode);
+    if (country?.flag) {
+      const img = document.createElement("img");
+      img.src = country.flag;
+      img.alt = "";
+      img.className = "mm-flag-image";
+      return img;
+    }
+    return document.createTextNode(flagEmoji(countryCode) || "\u{1F310}");
+  }
+  function optionContent(code, flag) {
+    const wrap = document.createElement("span");
+    wrap.className = "mm-dropdown-content";
+    const flagBox = document.createElement("span");
+    flagBox.className = "mm-flag";
+    flagBox.setAttribute("aria-hidden", "true");
+    flagBox.append(flag);
+    const text = document.createElement("span");
+    text.className = "mm-dropdown-code";
+    text.textContent = code;
+    wrap.append(flagBox, text);
+    return wrap;
+  }
+  function currencyDropdown(options) {
+    const root = document.createElement("div");
+    root.className = `mm-dropdown ${options.className ?? ""}`.trim();
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "mm-dropdown-button";
+    button.setAttribute("aria-haspopup", "listbox");
+    button.setAttribute("aria-expanded", "false");
+    button.setAttribute("aria-label", options.label);
+    const caret = document.createElement("span");
+    caret.className = "mm-dropdown-caret";
+    caret.setAttribute("aria-hidden", "true");
+    button.append(optionContent(options.selected, options.flagFor(options.selected)), caret);
+    const list = document.createElement("ul");
+    list.className = "mm-dropdown-list";
+    list.setAttribute("role", "listbox");
+    list.setAttribute("aria-label", options.label);
+    list.tabIndex = -1;
+    list.hidden = true;
+    const items = options.codes.map((code) => {
+      const item = document.createElement("li");
+      item.className = "mm-dropdown-option";
+      item.setAttribute("role", "option");
+      item.setAttribute("aria-selected", String(code === options.selected));
+      item.dataset.code = code;
+      item.tabIndex = -1;
+      item.append(optionContent(code, options.flagFor(code)));
+      if (code === options.selected) {
+        item.classList.add("is-selected");
+      }
+      list.append(item);
+      return item;
+    });
+    let active = Math.max(0, options.codes.indexOf(options.selected));
+    const focusItem = (index) => {
+      if (items.length === 0) {
+        return;
+      }
+      active = (index + items.length) % items.length;
+      items[active].focus();
+    };
+    const onOutside = (event) => {
+      if (!root.isConnected || !root.contains(event.target)) {
+        close(false);
+      }
+    };
+    function close(refocus) {
+      list.hidden = true;
+      button.setAttribute("aria-expanded", "false");
+      document.removeEventListener("pointerdown", onOutside, true);
+      if (refocus && root.isConnected) {
+        button.focus();
+      }
+    }
+    const open = () => {
+      list.hidden = false;
+      button.setAttribute("aria-expanded", "true");
+      document.addEventListener("pointerdown", onOutside, true);
+      focusItem(active);
+    };
+    const choose = (code) => {
+      close(true);
+      if (code !== options.selected) {
+        options.onSelect(code);
+      }
+    };
+    button.addEventListener("click", () => list.hidden ? open() : close(true));
+    button.addEventListener("keydown", (event) => {
+      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        event.preventDefault();
+        open();
+      }
+    });
+    list.addEventListener("click", (event) => {
+      const item = event.target.closest("[data-code]");
+      if (item?.dataset.code !== void 0) {
+        choose(item.dataset.code);
+      }
+    });
+    list.addEventListener("keydown", (event) => {
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        focusItem(active + 1);
+      } else if (event.key === "ArrowUp") {
+        event.preventDefault();
+        focusItem(active - 1);
+      } else if (event.key === "Home") {
+        event.preventDefault();
+        focusItem(0);
+      } else if (event.key === "End") {
+        event.preventDefault();
+        focusItem(items.length - 1);
+      } else if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        const code = items[active]?.dataset.code;
+        if (code !== void 0) {
+          choose(code);
+        }
+      } else if (event.key === "Escape" || event.key === "Tab") {
+        close(event.key === "Escape");
+      }
+    });
+    root.append(button, list);
+    return root;
+  }
 
   // ../../sdks/javascript/packages/checkout/src/form.ts
   var LOCALES = ["en", "fr"];
@@ -1363,7 +1569,7 @@
     });
     input.addEventListener("blur", () => {
       clearTimeout(timer);
-      if (input.value.trim() !== "") {
+      if (input.isConnected && input.value.trim() !== "") {
         runLookup();
       }
     });
@@ -1389,17 +1595,13 @@
       badge.textContent = state.currency;
       row.append(badge);
     } else {
-      const select = document.createElement("select");
-      select.className = "mm-currency-suffix mm-select";
-      for (const code of state.availableCurrencies) {
-        const option = document.createElement("option");
-        option.value = code;
-        option.textContent = code;
-        option.selected = state.currency === code;
-        select.append(option);
-      }
-      select.addEventListener("change", () => {
-        void checkout.setCurrency(select.value).catch(() => void 0);
+      const select = currencyDropdown({
+        codes: state.availableCurrencies,
+        selected: state.currency,
+        label: checkout.t("currency"),
+        flagFor: (code) => marketFlag(code, state.selectedProvider, state.countries),
+        onSelect: (code) => void checkout.setCurrency(code).catch(() => void 0),
+        className: "mm-currency-suffix"
       });
       row.append(select);
     }
@@ -1412,30 +1614,33 @@
     return [...new Set(state.availableCurrencies)].sort();
   }
   function payCurrencyField(checkout, state) {
-    const select = document.createElement("select");
-    select.className = "mm-input mm-input-bare mm-select";
-    for (const code of payCurrencyOptions(state)) {
-      const option = document.createElement("option");
-      option.value = code;
-      option.textContent = code;
-      option.selected = state.payCurrency === code;
-      select.append(option);
-    }
-    select.addEventListener("change", () => {
-      void checkout.setCurrency(select.value).catch(() => void 0);
+    const dropdown = currencyDropdown({
+      codes: payCurrencyOptions(state),
+      selected: state.payCurrency,
+      label: checkout.t("payIn"),
+      flagFor: (code) => marketFlag(code, state.selectedProvider, state.countries),
+      onSelect: (code) => void checkout.setCurrency(code).catch(() => void 0)
     });
-    return floatingField(checkout.t("payIn"), select);
+    return floatingField(checkout.t("payIn"), dropdown, checkout.t("payInHint"));
   }
   function feeBox(checkout, state) {
     const box = document.createElement("div");
     box.className = "mm-fee-box";
     const q = quote(state);
-    const currency = state.fees?.quote?.to_currency ?? state.currency;
-    box.append(feeRow(checkout.t("processingFee"), formatMoney(q.fee, state, currency)));
-    const total = feeRow(checkout.t("youPay"), formatMoney(q.pay, state, currency));
+    const fx = state.fees?.quote;
+    const converting = isConverting(state);
+    const payCurrency = fx?.to_currency ?? (converting ? state.payCurrency : state.currency);
+    if (state.amount.trim() !== "") {
+      box.append(feeRow(checkout.t("orderAmount"), formatMoney(state.amount, state, state.currency)));
+    }
+    if (converting) {
+      const target = fx?.to_currency ?? state.payCurrency;
+      box.append(feeRow(checkout.t("convertedAmount"), formatMoney(fx?.converted_amount ?? null, state, target)));
+    }
+    box.append(feeRow(checkout.t("processingFee"), formatMoney(q.fee, state, payCurrency)));
+    const total = feeRow(checkout.t("youPay"), formatMoney(q.pay, state, payCurrency));
     total.classList.add("mm-fee-total");
     box.append(total);
-    const fx = state.fees?.quote;
     if (fx !== void 0) {
       const note = document.createElement("p");
       note.className = "mm-hint";
@@ -1506,7 +1711,9 @@
   function applyPayState(button, checkout, state) {
     const ready = state.canPay;
     button.disabled = !ready;
-    const total = ready ? formatMoney(quote(state).pay, state, state.fees?.quote?.to_currency ?? state.currency) : "\u2014";
+    const fx = state.fees?.quote;
+    const payCurrency = fx?.to_currency ?? (isConverting(state) ? state.payCurrency : state.currency);
+    const total = ready ? formatMoney(quote(state).pay, state, payCurrency) : "\u2014";
     button.textContent = `${checkout.t("pay")} ${total}`;
   }
   function refreshPayButton(checkout, from) {
@@ -1515,13 +1722,17 @@
       applyPayState(button, checkout, checkout.getState());
     }
   }
+  function isConverting(state) {
+    return state.fees?.quote !== void 0 || state.payCurrency !== "" && state.payCurrency !== state.currency;
+  }
   function quote(state) {
     const amount = state.amount.trim() === "" ? null : state.amount;
     const fees = state.fees;
     return {
       receives: fees?.merchant_receives ?? amount,
       fee: fees?.processing_fee ?? null,
-      pay: fees?.total_to_pay ?? amount
+      // Before the conversion is quoted, `amount` is in another currency: never show it as the pay total.
+      pay: fees?.total_to_pay ?? (isConverting(state) ? null : amount)
     };
   }
   function formatMoney(value, state, currency = state.currency) {
@@ -1547,12 +1758,6 @@
       return img;
     }
     return document.createTextNode(flagEmoji(country?.code));
-  }
-  function flagEmoji(code) {
-    if (code === void 0 || !/^[A-Za-z]{2}$/.test(code)) {
-      return "";
-    }
-    return [...code.toUpperCase()].map((char) => String.fromCodePoint(127462 + char.charCodeAt(0) - 65)).join("");
   }
   function appendError(parent, state) {
     if (state.error === void 0 || state.error === "") {
@@ -1626,7 +1831,15 @@
       const fields = Array.from(element.querySelectorAll("input"));
       const focused = fields.findIndex((field) => field === document.activeElement);
       const caret = focused >= 0 ? fields[focused].selectionStart : null;
-      renderBody(state);
+      try {
+        renderBody(state);
+      } catch (error) {
+        renderedKey = void 0;
+        element.innerHTML = "";
+        element.classList.add("mm-checkout");
+        element.append(renderFailure(checkout, error));
+        console.error("[mainmoney] checkout render failed", error);
+      }
       applyPalette(element, state);
       if (focused >= 0) {
         const next = element.querySelectorAll("input")[focused];
@@ -1761,6 +1974,10 @@
     }
     return wrap;
   }
+  function renderFailure(checkout, error) {
+    const detail = error instanceof Error && error.message !== "" ? error.message : checkout.t("failed");
+    return retryStep(checkout, detail);
+  }
   function retryStep(checkout, message) {
     const wrap = document.createElement("div");
     wrap.className = "mm-confirm mm-retry";
@@ -1826,7 +2043,9 @@
     input.value = state.identifier;
     input.addEventListener("input", () => checkout.setIdentifier(input.value));
     input.addEventListener("blur", () => {
-      run(() => checkout.matchProvider());
+      if (input.isConnected) {
+        run(() => checkout.matchProvider());
+      }
     });
     if (phone && state.selectedCountry?.phone_code) {
       const row = document.createElement("div");
@@ -1936,6 +2155,9 @@
   function run(op) {
     void op().catch(() => void 0);
   }
+
+  // ../../sdks/javascript/packages/checkout/src/payment-link.ts
+  var RESUME_WINDOW_MS = 24 * 60 * 60 * 1e3;
 
   // assets/bootstrap.ts
   async function mountOne(cfg) {
