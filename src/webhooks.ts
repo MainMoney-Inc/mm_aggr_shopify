@@ -4,6 +4,8 @@ export type AggregatorWebhook = {
   merchant_reference?: string;
   status?: string;
   transaction_id?: string;
+  /** Present when the payment was made on a payment link. */
+  payment_link?: { reference: string; merchant_reference: string };
 };
 
 export function verifyAggregatorWebhook(

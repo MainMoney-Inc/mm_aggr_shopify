@@ -30,6 +30,16 @@ The checkout UI extension imports `createCheckout` from `@mainmoneyapp/js-checko
 and calls this app’s `/payments` proxy (`DEFAULT_PATHS`). Stores without
 checkout extensibility can use the HMAC-signed `/pay` page.
 
+### Payment link mode (mobile money and card)
+
+Add `mode=link` to a signed pay link (`signPayLink(secret, shop, amount, currency, reference, "link")`, the mode is
+part of the signature) and the page does not show the widget: it opens the payment on MainMoney's hosted page, which
+takes mobile money and card, and redirects the customer there. The app keeps one reusable free-amount link per
+currency (`SH-GENERIC-<CUR>`) and opens each payment on it with that payment's `amount`, `reference` (the payment's
+own `merchant_reference`) and optional `title`, so no link is created per order. The aggregator webhook still lands on
+`/webhooks/aggregator`; `markOrder` also receives `payment_link: { reference, merchant_reference }`. Requires the
+Node SDK 0.3.0.
+
 Do not put merchant API keys in the extension or theme JavaScript.
 
 ## Examples

@@ -16,3 +16,11 @@ describe("hosted pay page", () => {
     expect(sig).toHaveLength(64);
   });
 });
+
+describe("payment link mode", () => {
+  it("signs the mode so a signed api link cannot be switched to a payment link (and back)", () => {
+    const api = signPayLink("dev-secret", "demo.myshopify.com", "10.00", "USD", "SH-1");
+    const link = signPayLink("dev-secret", "demo.myshopify.com", "10.00", "USD", "SH-1", "link");
+    expect(link).not.toBe(api);
+  });
+});

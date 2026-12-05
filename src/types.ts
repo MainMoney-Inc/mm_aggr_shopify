@@ -12,6 +12,19 @@ export type MerchantSdk = {
   deposits: { create: (payload: JsonObject, idempotencyKey?: string | null) => Promise<unknown> };
   status: { check: (operationType: string, reference: string) => Promise<unknown> };
   refunds: { create: (payload: JsonObject, idempotencyKey?: string | null) => Promise<unknown> };
+  paymentLinks: {
+    getOrCreate: (payload: {
+      merchant_reference: string;
+      amount_mode: "free";
+      currency: string;
+      single_use: boolean;
+      title: string;
+    }) => Promise<{ id: string }>;
+    createSession: (
+      id: string,
+      overrides: { amount: string; merchant_reference: string; title?: string },
+    ) => Promise<{ url: string }>;
+  };
   webhooks: { verifyOrFail: (rawBody: string, signature: string, secret: string) => void };
 };
 

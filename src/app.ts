@@ -7,6 +7,7 @@ import express, { type Request, type Response } from "express";
 
 import { createCheckoutSession, MemoryCheckoutSessionStore } from "./checkout-session.js";
 import { payPageHtml } from "./pay-html.js";
+import { openPaymentLink, PaymentLinkInputError } from "./payment-link.js";
 import { ProxyCache } from "./proxy-cache.js";
 import { handleProxy } from "./proxy.js";
 import { SettingsStore } from "./settings-store.js";
@@ -19,7 +20,13 @@ export type AppDeps = {
   encryptionSecret: string;
   host: string;
   createClient: (settings: MerchantSettings) => MerchantSdk;
-  markOrder?: (shop: string, reference: string, status: string, transactionId?: string) => Promise<void>;
+  markOrder?: (
+    shop: string,
+    reference: string,
+    status: string,
+    transactionId?: string,
+    paymentLink?: { reference: string; merchant_reference: string },
+  ) => Promise<void>;
 };
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -182,7 +189,7 @@ export function createApp(deps: AppDeps): express.Express {
         settings.webhookSecret,
       );
       if (deps.markOrder !== undefined && payload.merchant_reference !== undefined) {
-        await deps.markOrder(shop, payload.merchant_reference, payload.status ?? "", payload.transaction_id);
+        await deps.markOrder(shop, payload.merchant_reference, payload.status ?? "", payload.transaction_id, payload.payment_link);
       }
       res.json({ received: true, paid: isPaid(payload.status), failed: isFailed(payload.status) });
     } catch (error) {
@@ -199,18 +206,48 @@ export function createApp(deps: AppDeps): express.Express {
     res.status(200).send("ok");
   });
 
+  const openLinkAndRedirect = async (
+    res: Response,
+    shop: string,
+    amount: string,
+    currency: string,
+    reference: string,
+    title: string,
+  ): Promise<void> => {
+    const settings = deps.settings.find(shop);
+    if (settings === null) {
+      res.status(503).send("MainMoney is not configured for this shop");
+      return;
+    }
+    try {
+      const url = await openPaymentLink(createClient(settings), { amount, currency, reference, title: title.slice(0, 140) });
+      res.redirect(303, url);
+    } catch (error) {
+      if (error instanceof PaymentLinkInputError) {
+        res.status(400).send(error.message);
+        return;
+      }
+      res.status(502).send("The payment could not be started. Please try again.");
+    }
+  };
+
   app.get("/pay", (req, res) => {
     const shop = String(req.query.shop ?? "").trim();
     const signature = String(req.query.sig ?? "");
     const amount = String(req.query.amount ?? "");
     const currency = String(req.query.currency ?? "");
     const reference = String(req.query.reference ?? "");
+    const mode = String(req.query.mode ?? "");
     const expected = createHmac("sha256", deps.encryptionSecret)
-      .update(`${shop}:${amount}:${currency}:${reference}`)
+      .update(payLinkMessage(shop, amount, currency, reference, mode))
       .digest("hex");
     if (shop === "" || signature === "" || expected.length !== signature.length
       || !timingSafeEqual(Buffer.from(expected, "utf8"), Buffer.from(signature, "utf8"))) {
       res.status(401).send("Invalid pay link");
+      return;
+    }
+    if (mode === "link") {
+      void openLinkAndRedirect(res, shop, amount, currency, reference, String(req.query.title ?? ""));
       return;
     }
     const session = createCheckoutSession({
@@ -247,6 +284,18 @@ export function createApp(deps: AppDeps): express.Express {
   return app;
 }
 
-export function signPayLink(secret: string, shop: string, amount: string, currency: string, reference: string): string {
-  return createHmac("sha256", secret).update(`${shop}:${amount}:${currency}:${reference}`).digest("hex");
+/** The signed message of a pay link; `mode=link` (payment link mode) is part of it so it cannot be switched. */
+function payLinkMessage(shop: string, amount: string, currency: string, reference: string, mode: string): string {
+  return `${shop}:${amount}:${currency}:${reference}${mode !== "" ? `:${mode}` : ""}`;
+}
+
+export function signPayLink(
+  secret: string,
+  shop: string,
+  amount: string,
+  currency: string,
+  reference: string,
+  mode: "" | "link" = "",
+): string {
+  return createHmac("sha256", secret).update(payLinkMessage(shop, amount, currency, reference, mode)).digest("hex");
 }
