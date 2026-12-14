@@ -42,6 +42,10 @@ Node SDK 0.3.0.
 
 Do not put merchant API keys in the extension or theme JavaScript.
 
+## Returning after payment
+
+This integration uses one reusable payment link per currency and does not set a per-visitor `redirect_url`, so after paying the customer stays on the hosted page. Outcomes reach your site through the signed webhook (`/webhooks/aggregator`). If you set a `redirect_url` on the link in the MainMoney portal, its host must be in **SDK preferences > Allowed redirect hosts** (when that list is not empty), and the `status`/`reference`/`attempt_id` the page appends to it must never be trusted: confirm the payment through the API or the webhook.
+
 ## Examples
 
 Development-store seed scripts and a hosted `/pay` helper live in [examples/dev-store](examples/dev-store).
